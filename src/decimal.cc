@@ -1822,9 +1822,15 @@ decimal_p decimal::subtract(decimal_r x, decimal_r y)
     size_t   kshift = yshift / 3;
     kint     mod3   = yshift % 3;
 
-    // Size of result - y can be wider than x
-    size_t   ps     = (Settings.Precision() + 2) / 3;
-    size_t   rs     = std::min(ps, std::max(xs, ys + (yshift + 2) / 3));
+    // Total size of y after shift
+    size_t   ys_shifted = ys + (yshift + 2) / 3;
+
+    // Size of result in number of kigits
+    // Plus one extra kigit to be used as guard
+    size_t   ps     = (Settings.Precision() + 2) / 3 + 1;
+    // Find the smaller of the 2 between user set precision and
+    // the higher of x or y sizes. y can be wider than x.
+    size_t   rs     = std::min(ps, std::max(xs, ys_shifted));
 
     // Allocate the mantissa
     scribble scr;
@@ -1832,10 +1838,41 @@ decimal_p decimal::subtract(decimal_r x, decimal_r y)
     if (!rb)
         return nullptr;
 
-    // Subtraction loop
     kint   hmul  = mod3 == 2 ? 100 : mod3 == 1 ? 10 : 1;
     kint   lmul  = 1000 / hmul;
-    kint   carry = 0;
+
+    // Scan y for any dropped, non-zero kigit.
+    // We scan from the last kigit backwards. For a normalized
+    // input, we should probably find one on first iteration.
+    //
+    // Note: We're not considering x digits past the guard.
+    // Sticky borrow could be wrong if x also discards digits.
+    //
+    // Don't look for sticky if shifted y size fits in the
+    // the result size.
+    kint y_sticky = 0;
+    if (ys_shifted > rs)
+    {
+        // Start searching from the end
+        size_t y_index = ys;
+
+        // Loop until we find a non-zero kigit or
+        // until we hit the guard
+        while (!y_sticky && (y_index + kshift) >= rs)
+        {
+            // Check each shifted kigit
+            if (y_index < ys)
+                y_sticky = (kigit(+yb, y_index) / hmul) > 0;
+            if (!y_sticky && y_index)
+                y_sticky = (kigit(+yb, y_index - 1) % hmul) > 0;
+            
+            y_index--;
+        }
+    }
+    
+    // Subtraction loop
+    // Carry starts with a borrow from sticky y, if any
+    kint   carry = y_sticky;
     size_t ko    = rs;
     while (ko-- > 0)
     {
@@ -1861,10 +1898,13 @@ decimal_p decimal::subtract(decimal_r x, decimal_r y)
     // for those above it. The zero kigits below it remain zero: the
     // complement to 1000 of zero is not a valid kigit, which gave an error
     // for 0.123456 - 0.124456 and zero for 0.500001 - 0.600001
+    //
+    // If there was a sticky y, then complement will be too big by 1, 
+    // so we therefore take it out of the initial rev.
     if (carry)
     {
         ko = rs;
-        uint rev = 1000;
+        uint rev = 1000 - y_sticky;
         while (ko --> 0)
         {
             if (rev == 1000 && rb[ko] == 0)
@@ -1886,7 +1926,14 @@ decimal_p decimal::subtract(decimal_r x, decimal_r y)
     // Build the result
     gcp<kint> kigits = rb;
     decimal_p result = rt.make<decimal>(ty, xe, rs, kigits);
-    return result;
+
+    // Since we will call round method, check that result isn't
+    // a null pointer first
+    if (!result)
+        return nullptr;
+
+    // Round off guard digit to set precision
+    return result->precision(Settings.Precision());
 }
 
 
